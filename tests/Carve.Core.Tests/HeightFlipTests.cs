@@ -17,7 +17,7 @@ public class HeightFlipTests
     private static PolygonMesh Unflipped()
     {
         var field = DetailField();
-        var refining = new Refining(Refine.Tolerance, Refine.MinEdge, (_, _, uv) => Vector3.UnitY * (float)(Amount * (field.Sample(uv!.Value) - 0.5)), true);
+        var refining = new Refining(Refine.Tolerance, Refine.MinEdge, _ => Vector3.UnitY, (_, uv) => Amount * (field.Sample(uv!.Value) - 0.5), true);
         var cut = Ok(Tessellation.Refine(DetailSlab(), Refine.MaxEdge, [0], refining, out _, out _));
         var pieces = Enumerable.Range(0, cut.Faces.Count).Where(f => cut.Faces[f].Loop.Count == 3).ToList();
         return Ok(Displacement.Displace(cut, null, Source, Amount, 0.5f, Vector3.UnitY, out _, pieces, pinBorder: true));

@@ -158,7 +158,7 @@ public static class Tessellation
         SortedDictionary<int, Face> reshaped;
         List<Face> newFaces;
         List<(int Face, int[] Added)> made;
-        var measured = new Dictionary<int, Dictionary<((Vector2D, Vector2D, Vector2D) Points, int Flags), bool>>();
+        var measured = refine?.Measured ?? new Dictionary<int, Dictionary<((Vector2D, Vector2D, Vector2D) Points, int Flags), bool>>();
         for (var pass = 0; ; pass++)
         {
             added.Clear();
@@ -403,23 +403,36 @@ public static class Tessellation
             on.TryGetValue(a, out var ea) ? ea.Key : on.TryGetValue(b, out var eb) ? eb.Key
             : ids[a] < ids[b] ? (ids[a], ids[b]) : (ids[b], ids[a]);
 
-        // Where the surface is at a point of the face: on the face, then offset by the field, or unmoved on a pinned border.
-        Vector3D Displaced(Vector2D p, bool pinned = false)
+        // A point of the face: where it is flat, that as a vertex would have it, and its UV.
+        (Vector3D Flat, Vector3 At, Vector2? Uv) PointOf(Vector2D p)
         {
             var (a, b, c, wa, wb, wc) = blend(p);
             var position = D(mesh.Vertices[a]) * wa + D(mesh.Vertices[b]) * wb + D(mesh.Vertices[c]) * wc;
-            if (pinned) return position;
             Vector2? uv = UvOf(a) is { } ua ? ua * (float)wa + UvOf(b)!.Value * (float)wb + UvOf(c)!.Value * (float)wc : null;
-            var at = new Vector3((float)position.X, (float)position.Y, (float)position.Z);
-            return position + D(refine.Offset(f, at, uv));
+            return (position, new Vector3((float)position.X, (float)position.Y, (float)position.Z), uv);
+        }
+        var along = refine.Along(f);
+        // A loop point's position as the cut makes its vertex (an old vertex, or a lerp along its edge), so it finds its move.
+        Vector3 Exact(int i, Vector3 at) => i >= ids.Count || ids[i] < 0 ? at
+            : ids[i] < mesh.Vertices.Count ? mesh.Vertices[ids[i]]
+            : context.ChainAt.TryGetValue(ids[i], out var e) ? Vector3.Lerp(mesh.Vertices[e.Key.Lo], mesh.Vertices[e.Key.Hi], (float)e.T) : at;
+        // T-282: a corner moves as displace will move its vertex (along its area-weighted normal, by a seam's mean height) where
+        // the last round's cut said so; else, and on a pinned border, along the face's direction by the face's own height.
+        Move MoveOf(int i, bool pinned)
+        {
+            var (flat, at, uv) = PointOf(cdt.Point(i));
+            var plain = refine.Rise(at, uv);
+            if (pinned) return new(flat, along, plain, plain, false);
+            var (dir, rise) = refine.Moved is { } moved ? moved(Exact(i, at), (along, plain)) : (along, plain);
+            return new(flat, dir, rise, plain, true);
         }
         // With pin_border, a loop edge on the selection's border stays put, and so do the points on it.
         bool Loop(int a, int b) => onLoop is null || onLoop((cdt.Point(a) + cdt.Point(b)) * 0.5);
         bool RimEdge(int a, int b) => context.Rim is { } rim && cdt.IsConstrained(a, b) && Loop(a, b) && rim.Contains(EdgeOf(a, b));
         bool Pinned(int i) => context.Rim is { } rim && (on.TryGetValue(i, out var e) ? rim.Contains(e.Key)
             : i < ids.Count && ids[i] >= 0 && rim.Any(r => r.Item1 == ids[i] || r.Item2 == ids[i]));
-        var cache = new Dictionary<int, Vector3D>();
-        Vector3D Corner(int i) => cache.TryGetValue(i, out var d) ? d : cache[i] = Displaced(cdt.Point(i), Pinned(i));
+        var cache = new Dictionary<int, Move>();
+        Move Corner(int i) => cache.TryGetValue(i, out var d) ? d : cache[i] = MoveOf(i, Pinned(i));
 
         // The barycentric lattice of order 6 less the corners: the edge midpoints, the centre and 22 more (the person,
         // 2026-12-01: enough samples that a feature narrower than the triangle, as the step's edge, is still seen).
@@ -445,7 +458,10 @@ public static class Tessellation
         // With pin_border off (pinnedRim false), every corner is where the displacement puts it and no sample is skipped.
         bool Measured(int a, int b, int c, bool pinnedRim = true)
         {
-            var (da, db, dc) = pinnedRim ? (Corner(a), Corner(b), Corner(c)) : (Displaced(cdt.Point(a)), Displaced(cdt.Point(b)), Displaced(cdt.Point(c)));
+            var (ma, mb, mc) = pinnedRim ? (Corner(a), Corner(b), Corner(c)) : (MoveOf(a, false), MoveOf(b, false), MoveOf(c, false));
+            var (da, db, dc) = (ma.Displaced, mb.Displaced, mc.Displaced);
+            // Each corner as the face alone would move it: a sample then moves along the face's direction by its own height, as before.
+            var plain = ma.Along == along && mb.Along == along && mc.Along == along && ma.Rise == ma.Plain && mb.Rise == mb.Plain && mc.Rise == mc.Plain;
             var (pa, pb, pc) = (cdt.Point(a), cdt.Point(b), cdt.Point(c));
             var (rab, rbc, rca) = pinnedRim ? (RimEdge(a, b), RimEdge(b, c), RimEdge(c, a)) : (false, false, false);
             for (var i = 0; i <= Order; i++)
@@ -456,7 +472,13 @@ public static class Tessellation
                     // A point on a pinned edge is where the flat triangle is: the cliff to the border is accepted (T-263's ramp).
                     if ((k == 0 && rab) || (i == 0 && rbc) || (j == 0 && rca)) continue;
                     var (wa, wb, wc) = ((double)i / Order, (double)j / Order, (double)k / Order);
-                    var surface = Displaced(pa * wa + pb * wb + pc * wc);
+                    var (flat, at, uv) = PointOf(pa * wa + pb * wb + pc * wc);
+                    var rise = refine.Rise(at, uv);
+                    // T-282: else a point between the corners moves along their directions blended, by the field's height there
+                    // and the blend of how far each corner's height (a seam's mean) is from the face's own.
+                    var surface = plain ? flat + D(along * (float)rise)
+                        : flat + (D(ma.Along) * wa + D(mb.Along) * wb + D(mc.Along) * wc)
+                            * (rise + wa * (ma.Rise - ma.Plain) + wb * (mb.Rise - mb.Plain) + wc * (mc.Rise - mc.Plain));
                     if (Length(surface - (da * wa + db * wb + dc * wc)) > refine.Tolerance) return true;
                 }
             return false;
@@ -556,7 +578,23 @@ public static class Tessellation
 
 /// <summary>
 /// T-274: what error-driven refinement needs beside <c>max_edge</c>: the tolerance in metres, the floor on edge length,
-/// and the offset the displacement gives a point of a face (face id,
-/// position, UV when the face has them).
+/// the face's own direction (axis or its normal, by face id) and rise at a point (position, UV when the face has them).
 /// </summary>
-internal sealed record Refining(double Tolerance, double MinEdge, Func<int, Vector3, Vector2?, Vector3> Offset, bool PinBorder = false, FeatureSpec? Feature = null);
+internal sealed record Refining(double Tolerance, double MinEdge, Func<int, Vector3> Along, Func<Vector3, Vector2?, double> Rise, bool PinBorder = false,
+    FeatureSpec? Feature = null)
+{
+    /// <summary>
+    /// T-282: a corner's move (direction, rise) as displace will make it, by the vertex's flat position, given the face's own
+    /// (<see cref="Along"/> and <see cref="Rise"/>); none keeps the face's own.
+    /// </summary>
+    public Func<Vector3, (Vector3 Along, double Rise), (Vector3 Along, double Rise)>? Moved { get; init; }
+
+    /// <summary>T-282: the measure's answers by face, kept by the caller across refinements of the same faces.</summary>
+    public Dictionary<int, Dictionary<((Vector2D, Vector2D, Vector2D) Points, int Flags), bool>>? Measured { get; init; }
+}
+
+/// <summary>T-282: a corner of a measured triangle: where it is flat, its direction and rise, the face's own rise, and whether it moves.</summary>
+internal readonly record struct Move(Vector3D Flat, Vector3 Along, double Rise, double Plain, bool Moves)
+{
+    public Vector3D Displaced => Moves ? Flat + PlaneGeometry.D(Along * (float)Rise) : Flat;
+}

@@ -148,7 +148,7 @@ public class RefineTests
     public void The_hard_stop_refuses_a_refinement_that_passes_it_and_changes_nothing()
     {
         var field = DetailField();
-        var refining = new Refining(1e-6, 0.001, (_, _, uv) => Up * (float)(Amount * (field.Sample(uv!.Value) - 0.5)));
+        var refining = new Refining(1e-6, 0.001, _ => Up, (_, uv) => Amount * (field.Sample(uv!.Value) - 0.5));
         var result = Tessellation.Tessellate(DetailSlab(), 0.3, [DetailTop], 2_000, refining, out _, out _);
         Assert.False(result.Succeeded);
         Assert.Contains(result.Errors, e => e.Element == "refine" && e.Message.Contains("2,000"));
@@ -165,6 +165,122 @@ public class RefineTests
         // RV-126: the cliff to the pinned rim is accepted, so it is neither counted nor warned of.
         Assert.Equal(0, report!.OverTolerance);
         Assert.DoesNotContain(report.Warnings, w => w.Contains("still over tolerance"));
+    }
+}
+
+/// <summary>
+/// T-282: refine's tolerance holds with no axis and no pin, where displace moves a vertex along its area-weighted normal, and
+/// at a UV seam, where it reads the mean of the vertex's corners. The moves and the error are worked here from the flat cut.
+/// </summary>
+[Trait("Tier", "unit")]
+public class RefineAlongDisplaceTests
+{
+    [Fact]
+    public void A_cube_top_refined_without_axis_or_pin_is_within_tolerance_on_its_border_triangles()
+    {
+        var source = new NoiseSource(7, 0.2, 3);
+        var refine = new Refinement(0.005, 0.25, 0.02);
+        var flat = Ok(Displacement.RefinedCut(Cube(), source, 0.1f, 0.5f, null, [3], false, refine, out var cut, out _));
+        var displaced = Ok(Displacement.Displace(Cube(), null, source, 0.1f, 0.5f, null, out _, [3], refine: refine));
+        static bool OnRim(Vector3 p) => p.X is < 1e-5f or > 1 - 1e-5f || p.Z is < 1e-5f or > 1 - 1e-5f;
+        var held = Held(flat, displaced, [3, .. cut.NewFaces], null, 0.1f, (at, _) => Noise.Height(at, source), refine, OnRim);
+        Assert.True(held.Rim > 50, $"checked {held.Rim} triangles on the top's border");
+        Assert.True(held.Missed.Count == 0, $"{held.Missed.Count} of {held.Checked} triangles over tolerance: {string.Join("; ", held.Missed.Take(10))}");
+        // The border's vertices go out sideways as well as up: along the top's normal the measure would be wrong there.
+        Assert.Contains(flat.Vertices.Select((p, v) => (p, v)).Where(x => x.p.Y > 1 - 1e-5f && OnRim(x.p)),
+            x => Math.Abs(displaced.Vertices[x.v].X - x.p.X) + Math.Abs(displaced.Vertices[x.v].Z - x.p.Z) > 0.01f);
+    }
+
+    [Fact]
+    public void A_fold_on_a_uv_seam_is_within_tolerance_where_displace_reads_the_seam_mean()
+    {
+        // Two quads folded along x = 0.5 (A in y = 0, facing +y; B in x = 0.5, facing +x), no axis, so the fold's corners
+        // move out along the diagonal. A maps u 0..0.5 and B u 0.55..0.8: across the fold the field reads 0.1 on A's side and
+        // about 0.12 on B's, and displace moves each fold vertex by the mean. With a single direction the seam's mean cancels
+        // out of the error (RV-129); along a varying one it does not.
+        var fold = Make([new(0, 0, 0), new(0.5f, 0, 0), new(0.5f, 0, 0.5f), new(0, 0, 0.5f), new(0.5f, 0.5f, 0), new(0.5f, 0.5f, 0.5f)],
+            [[0, 3, 2, 1], [1, 4, 5, 2]]);
+        Vector2 Uv(int f, Vector3 p) => f == 0 ? new(p.X, p.Z * 2) : new(0.52f + p.Y * 0.5f, p.Z * 2);
+        var uvs = new[] { 0, 1 }.Select(f => KeyValuePair.Create(f, (IReadOnlyList<Vector2>?)fold.Faces[f].Corners.Select(v => Uv(f, fold.Vertices[v])).ToArray()));
+        var mesh = fold.WithUvs(MeshUvs.None.WithFaces(uvs));
+        var field = new HeightField(256, 4, [.. Enumerable.Range(0, 1024).Select(i => (float)(0.5 + 0.4 * Math.Sin(2 * Math.PI * (((i % 256) + 0.5) / 256 + 0.125))))]);
+        var source = new FieldSource(field, "wave");
+        var refine = new Refinement(0.004, 0.25, 0.02);
+        var flat = Ok(Displacement.RefinedCut(mesh, source, 0.3f, 0.5f, null, [0, 1], false, refine, out var cut, out _));
+        var displaced = Ok(Displacement.Displace(mesh, null, source, 0.3f, 0.5f, null, out _, [0, 1], refine: refine));
+        static bool OnFold(Vector3 p) => Math.Abs(p.X - 0.5f) < 1e-5f && Math.Abs(p.Y) < 1e-5f;
+        var held = Held(flat, displaced, [0, 1, .. cut.NewFaces], null, 0.3f, (_, uv) => field.Sample(uv!.Value), refine, OnFold);
+        Assert.True(held.Missed.Count == 0, $"{held.Missed.Count} of {held.Checked} triangles over tolerance: {string.Join("; ", held.Missed.Take(10))}");
+        Assert.True(held.Rim > 10, $"checked {held.Rim} triangles on the fold");
+    }
+
+    [Fact]
+    public void A_bent_quad_reports_nothing_over_that_min_edge_did_not_stop()
+    {
+        // RV-130: refine reads a bent face's points on its own triangles, the pieces are flat; that difference is no stale move.
+        var bent = Make([new(0, 0, 0), new(0, 0, 1), new(1, 0.1f, 1), new(1, 0, 0)], [[0, 1, 2, 3]]);
+        var result = Displacement.Displace(bent, null, new NoiseSource(7, 0.2, 3), 0.1f, 0.5f, null, out var report, [0],
+            refine: new Refinement(0.002, 0.25, 0.02));
+        Ok(result);
+        Assert.Equal(0, report!.OverTolerance);
+    }
+
+    /// <summary>
+    /// Each piece of the flat cut with its longest edge above min_edge, sampled at the measure's 25 points: the displaced
+    /// triangle against the surface, each point moved along its corners' directions blended, by the field's height there
+    /// plus the blend of how far each corner's height (displace's: the mean over its corners) is from the face's own.
+    /// Also holds that displace moved every corner as worked here. <paramref name="marked"/> picks the triangles counted in Rim.
+    /// </summary>
+    private static (int Checked, int Rim, List<string> Missed) Held(PolygonMesh flat, PolygonMesh displaced, IReadOnlyCollection<int> pieces,
+        Vector3? axis, float amount, Func<Vector3, Vector2?, double> height, Refinement refine, Func<Vector3, bool> marked)
+    {
+        var normals = new Vector3[flat.Vertices.Count];
+        var sums = new Dictionary<int, (double Total, int Count)>();
+        foreach (var f in flat.LiveFaces)
+        {
+            var corners = flat.Faces[f].Corners;
+            var uvs = flat.Uvs?.Of(f);
+            for (var k = 0; k < corners.Count; k++)
+            {
+                normals[corners[k]] += flat.FaceNormal(f) * (float)flat.FaceArea(f);
+                var (total, count) = sums.GetValueOrDefault(corners[k]);
+                sums[corners[k]] = (total + height(flat.Vertices[corners[k]], uvs?[k]), count + 1);
+            }
+        }
+        double Rise(double h) => amount * (h - 0.5);
+        Vector3 Along(int v) => axis ?? Vector3.Normalize(normals[v]);
+        double RiseOf(int v) => Rise(sums[v].Total / sums[v].Count);
+
+        var (checkedCount, rim, missed) = (0, 0, new List<string>());
+        foreach (var f in pieces)
+        {
+            var c = flat.Faces[f].Corners;
+            Assert.Equal(3, c.Count);
+            foreach (var v in c)
+                Assert.True((displaced.Vertices[v] - (flat.Vertices[v] + Along(v) * (float)RiseOf(v))).Length() < 1e-5f, $"vertex {v} moved otherwise");
+            var p = c.Select(v => flat.Vertices[v]).ToArray();
+            if (new[] { p[0] - p[1], p[1] - p[2], p[2] - p[0] }.Max(e => e.Length()) <= refine.MinEdge * 1.0001) continue;
+            checkedCount++;
+            if (p.Count(marked) >= 1) rim++;
+            var uvs = flat.Uvs?.Of(f);
+            var own = Enumerable.Range(0, 3).Select(k => Rise(height(p[k], uvs?[k]))).ToArray();
+            var worst = 0.0;
+            for (var i = 0; i <= 6; i++)
+                for (var j = 0; i + j <= 6; j++)
+                {
+                    var w = new[] { i / 6.0, j / 6.0, (6 - i - j) / 6.0 };
+                    if (w.Contains(1.0)) continue;
+                    Vector3D Sum(Func<int, Vector3D> of) => of(0) * w[0] + of(1) * w[1] + of(2) * w[2];
+                    var at = Sum(k => Vector3D.From(p[k]));
+                    Vector2? uv = uvs is null ? null : uvs[0] * (float)w[0] + uvs[1] * (float)w[1] + uvs[2] * (float)w[2];
+                    var rise = Rise(height(new Vector3((float)at.X, (float)at.Y, (float)at.Z), uv)) + Enumerable.Range(0, 3).Sum(k => w[k] * (RiseOf(c[k]) - own[k]));
+                    var surface = at + Sum(k => Vector3D.From(Along(c[k]))) * rise;
+                    var triangle = Sum(k => Vector3D.From(displaced.Vertices[c[k]]));
+                    worst = Math.Max(worst, (surface - triangle).Length());
+                }
+            if (worst > refine.Tolerance) missed.Add($"face {f}{(p.Any(marked) ? " (marked)" : "")} off {worst:F4}");
+        }
+        return (checkedCount, rim, missed);
     }
 }
 
