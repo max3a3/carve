@@ -1,3 +1,5 @@
+.idea/
+
 # cairn: generated listing pages, never committed
 docs/tasks/index.md
 docs/bugs/index.md
