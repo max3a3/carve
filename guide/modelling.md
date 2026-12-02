@@ -24,6 +24,19 @@ the paths relative to the folder carve was started in (its working directory):
    models.LoadModel(new ContentPath("models/crate.glb"))
    ```
 
+Without an MCP client or a running server, convert the same saved source with
+the command-line converter:
+
+```powershell
+dotnet run --project src/Carve.Convert -- "C:/path to/crate.carve" "C:/path to/game/Content/models/crate.glb"
+```
+
+Add `--overwrite` to replace an existing `.glb`. `--allow-unweighted` uses the
+MCP export escape hatch for a work-in-progress skinned model;
+`--limits <path>` names a game-limits JSON file or folder, and `--write-limits`
+creates or fills its starting values. Texture and graph paths in the `.carve`
+file resolve from that file's folder, not the process working directory.
+
 The tool descriptions carry the same sequence, so an agent that has only the
 tool list can follow it.
 

@@ -59,6 +59,20 @@ Those two need no GPU and are what CI runs. The version comes from the
 `vX.Y.Z` git tags, so fetch them. The other suites, the update check and how to
 turn it off are in [Building, versions and test suites](guide/building.md).
 
+## Convert a `.carve` file
+
+Build once, then convert an editable `.carve` model directly without starting
+the MCP server or opening a graphics device:
+
+```powershell
+dotnet run --project src/Carve.Convert -- "C:/path to/crate.carve" "C:/path to/game/Content/models/crate.glb"
+```
+
+The output path is refused if it already exists; add `--overwrite` to replace
+it. Materials and graph paths are resolved from the `.carve` file's folder.
+The optional `--allow-unweighted`, `--limits <path>`, and `--write-limits`
+switches match the MCP `export` mode's corresponding options.
+
 ## Documentation
 
 - [The guide](guide/README.md): a page per area, from an empty file to a game

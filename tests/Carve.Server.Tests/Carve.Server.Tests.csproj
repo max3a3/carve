@@ -29,6 +29,7 @@
   -->
   <ItemGroup>
     <ProjectReference Include="../../src/Carve.Server/Carve.Server.csproj" Aliases="carve" />
+    <ProjectReference Include="../../src/Carve.Convert/Carve.Convert.csproj" />
   </ItemGroup>
 
   <!-- Built first and started as real processes, never linked. -->

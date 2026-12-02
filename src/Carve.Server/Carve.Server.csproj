@@ -29,4 +29,8 @@
     <Using Include="Carve.Hosting" />
   </ItemGroup>
 
+  <ItemGroup>
+    <InternalsVisibleTo Include="Carve.Convert" />
+  </ItemGroup>
+
 </Project>

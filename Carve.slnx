@@ -45,6 +45,7 @@
   <Project Path="src/Carve.Extensibility/Carve.Extensibility.csproj" />
   <Project Path="src/Carve.Hosting/Carve.Hosting.csproj" />
   <Project Path="src/Carve.Server/Carve.Server.csproj" />
+  <Project Path="src/Carve.Convert/Carve.Convert.csproj" />
   <Project Path="src/Carve.Graphs/Carve.Graphs.csproj" />
   <Project Path="src/Patina.Graphs/Patina.Graphs.csproj" />
   <Project Path="src/Patina.Server/Patina.Server.csproj" />

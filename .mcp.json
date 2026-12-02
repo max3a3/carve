@@ -1,0 +1,26 @@
+{
+  "mcpServers": {
+    "carve": {
+      "type": "stdio",
+      "command": "dotnet",
+      "args": [
+        "run",
+        "--project",
+        "C:/work/vibecoding/dot-net/carve/src/Carve.Server",
+        "--no-launch-profile",
+        "--no-build"
+      ]
+    },
+    "patina": {
+      "type": "stdio",
+      "command": "dotnet",
+      "args": [
+        "run",
+        "--project",
+        "C:/work/vibecoding/dot-net/carve/src/Patina.Server",
+        "--no-launch-profile",
+        "--no-build"
+      ]
+    }
+  }
+}

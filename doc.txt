@@ -1,0 +1,12 @@
+
+junction carve-test C:\work\vibecoding\dot-net\carve-test
+
+
+dotnet run --project src/Carve.Convert -- "carve-test/ornate_chair.carve" "carve-test/ornate_chair.glb"
+
+
+dotnet publish src/Carve.Convert/Carve.Convert.csproj -c Release -r win-x64 --self-contained true -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true -o .\publish\win-x64
+
+.\publish\win-x64\Carve.Convert.exe "samples\barrel-textured.carve" "carve-test\barrel-textured.glb"
+
+.\publish\win-x64\Carve.Convert.exe "samples\gardener.carve" "carve-test\gardener.glb"

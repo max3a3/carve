@@ -144,7 +144,6 @@ internal sealed class ExportTool(ModelStore store, ToolFolder toolFolder, GraphB
             if (value is "model" or "clips" or "piece") kind = value;
             else errors.Add($"mode: expected \"model\", \"clips\" or \"piece\", got {Describe(mode.Value)}");
         }
-        var clips = kind == "clips";
         List<string>? pieceMeshes = null;
         if (!Absent(meshes))
         {
@@ -156,210 +155,20 @@ internal sealed class ExportTool(ModelStore store, ToolFolder toolFolder, GraphB
         else if (kind == "piece") pieceMeshes = [];
         if (errors.Count > 0) return Failed("export", errors);
 
-        var model = store.Current.Model;
-        if (model.Combined is null && !clips) return Error("export: " + NoMesh); // clips mode needs no mesh (the person, 2026-11-09)
-
-        // T-164: each graph slot is baked (or found cached, as render's bake) and written as an ordinary PNG; clips mode writes no material.
-        var baked = new List<GraphBakes.Baked>();
-        string? copies = null;
-        IReadOnlyList<(string Copy, string Material, string Mesh)> made = [];
-        if (!clips && model.Materials.Any(m => m.HasGraph))
-        {
-            try
-            {
-                var drawn = bakes.Resolve(model, cancellationToken);
-                baked.AddRange(drawn.Baked);
-                model = drawn.Model;
-                made = drawn.Copies;
-            }
-            catch (GraphSlotProblemException e)
-            {
-                return Error(e.Message);
-            }
-            if (kind != "piece") (model, copies) = Copies(model, made); // a piece names its copies over the meshes it writes
-        }
-        var mesh = model.Combined;
-
-        var target = ToolPaths.Resolve("export", text, Extension, out var pathError, toolFolder.Directory);
-        if (target is null) return Error(pathError!);
-
-        // T-51: the game's limits, read and checked before anything is written.
-        var source = LimitsSource.Find("export", limitsPath, writeLimits, target.FullPath, out var limitsError, toolFolder.Directory);
-        if (source is null) return Error(limitsError!);
-
-        cancellationToken.ThrowIfCancellationRequested(); // RV-82: a cancelled export writes nothing, the bake done or not
-        var written = clips ? Clips(model, target, replace, source)
-            : kind == "piece" ? Piece(model, made, pieceMeshes ?? [], target, allowUnweighted, replace, source, level)
-            : model.Skeleton is not null ? Skinned(model, target, allowUnweighted, replace, source, copies: copies, level: level)
-            : Static(model, mesh!, target, replace, source, copies, level);
-        if (written.IsError == true) return written;
-        var bakedText = GraphBakes.Text(baked);
-        if (!source.NeedsWrite) return Quiet(Line(TextOf(written) + bakedText), level);
-
-        // The .glb is written; the limits file follows it, so a refused export writes neither.
-        if (!source.Write("export", out var writeLimitsError))
-            return Error($"{writeLimitsError} The .glb was written: {TextOf(written)}");
-        return Quiet(Line(TextOf(written).Replace(source.Describe(written: false), source.Describe(written: true), StringComparison.Ordinal) + bakedText), level);
+        var request = new ModelExportRequest(
+            text!,
+            replace,
+            allowUnweighted,
+            limitsPath,
+            writeLimits,
+            toolFolder.Directory,
+            kind,
+            pieceMeshes,
+            level);
+        var result = ModelExporter.Export(store.Current.Model, request, bakes, cancellationToken);
+        if (!result.Succeeded) return Error(result.Error!);
+        return Quiet(Line(result.Summary!), level);
     }
 
-    private static string TextOf(CallToolResult result) => ((TextContentBlock)result.Content[0]).Text;
 
-    /// <summary>A model with no skeleton: every mesh merged into one, as T-30 writes it, warned on the game's limits.</summary>
-    private static CallToolResult Static(Model model, PolygonMesh mesh, ToolPath target, bool overwrite, LimitsSource source, string? copies, Verbosity level)
-    {
-        if (GlbParts.HasMoving(model)) return Tree(model, mesh, target, overwrite, source, copies, level);
-        var triangles = Shading.Triangles(mesh);
-        var bytes = GlbExport.Write(mesh, triangles, target.Stem, model.Materials);
-        if (!ToolPaths.Write("export", target, bytes, out var replaced, out var writeError, overwrite)) return Error(writeError!);
-
-        var warnings = source.Limits.Warnings(model, triangles.Count, GlbExport.MaterialNames(mesh, model.Materials).Length);
-        return Line(Summary(mesh, GlbExport.MaterialNames(mesh, model.Materials), target, replaced, triangles.Count, TargetsPart(model) + source.Describe(written: false), warnings,
-            [.. GlbExport.UvWarnings(model), .. GlbExport.MaterialUvWarnings(model), .. Copy(copies)], level));
-    }
-
-    /// <summary>T-95: a model with parts marked moves, a node per moving part (<see cref="GlbParts"/>), counted on the game's limits as drawn.</summary>
-    private static CallToolResult Tree(Model model, PolygonMesh mesh, ToolPath target, bool overwrite, LimitsSource source, string? copies, Verbosity level)
-    {
-        if (GlbParts.Plan(model, target.Stem, out var refusal) is not { } layout) return Error($"export: {refusal}. Nothing was written.");
-        var bytes = GlbParts.Write(model, layout);
-        if (!ToolPaths.Write("export", target, bytes, out var replaced, out var writeError, overwrite)) return Error(writeError!);
-
-        var triangles = Shading.Triangles(mesh).Count;
-        var names = GlbExport.MaterialNames(mesh, model.Materials);
-        var warnings = source.Limits.Warnings(model, triangles, names.Length);
-        List<string> more = [.. GlbExport.UvWarnings(model), .. GlbExport.MaterialUvWarnings(model), .. Copy(copies)];
-        if (model.TargetNames.Count > 0)
-            more.Add("the file has morph targets and moving parts: a split load (ModelParseOptions SplitParts) refuses a file with morph targets, so a game reads this one with the merged load");
-        return Line(Summary(mesh, names, target, replaced, triangles, GlbParts.Describe(layout) + TargetsPart(model) + source.Describe(written: false), warnings, more, level));
-    }
-
-    /// <summary>Clips mode: the armature, skin and animations with no mesh, or a refusal that writes nothing.</summary>
-    private static CallToolResult Clips(Model model, ToolPath target, bool overwrite, LimitsSource source)
-    {
-        if (ClipsExport.Refusal(model) is { } refusal) return Error($"export: mode clips: {refusal}. Nothing was written.");
-        var bytes = ClipsExport.Write(model, target.Stem);
-        if (!ToolPaths.Write("export", target, bytes, out var replaced, out var writeError, overwrite)) return Error(writeError!);
-
-        var skeleton = model.Skeleton!;
-        static string N(int x) => x.ToString(CultureInfo.InvariantCulture);
-        var warnings = ClipChecks.Check(model);
-        return Line($"exported {target.Written(replaced)} as clips, with no mesh: "
-            + $"{N(skeleton.Bones.Count)} bone(s) {NameList.Quoted(skeleton.Names)}, {N(model.Clips.Count)} clip(s) {NameList.Quoted(model.Clips.Select(c => c.Name))}"
-            + source.Describe(written: false)
-            + WarningsSuffix(warnings));
-    }
-
-    /// <summary>Piece mode: the named meshes with the whole skeleton and no clips, or a refusal that writes nothing.</summary>
-    private static CallToolResult Piece(Model model, IReadOnlyList<(string Copy, string Material, string Mesh)> made, List<string> meshes, ToolPath target, bool allowUnweighted, bool overwrite, LimitsSource source, Verbosity level)
-    {
-        if (PieceExport.Refusal(model, meshes) is { } refusal) return Error($"export: mode piece: {refusal}. Nothing was written.");
-        var (piece, copies) = Copies(PieceExport.Select(model, meshes), made);
-        return Skinned(piece, target, allowUnweighted, overwrite, source, asPiece: true, copies: copies, level: level);
-    }
-
-    /// <summary>A model with a skeleton: the skinned file, or a refusal listing unweighted vertices that writes nothing.</summary>
-    private static CallToolResult Skinned(Model model, ToolPath target, bool allowUnweighted, bool overwrite, LimitsSource source, bool asPiece = false, string? copies = null, Verbosity level = Verbosity.Summary)
-    {
-        static string N(int x) => x.ToString(CultureInfo.InvariantCulture);
-        // T-95: the parts baked into placed meshes, instances copied; moves has no effect, said in one warning.
-        var movesWarning = SkinnedExport.MovesWarning(model);
-        model = SkinnedExport.Baked(model);
-        var unweighted = SkinnedExport.Unweighted(model);
-        if (unweighted.Count > 0 && !allowUnweighted)
-        {
-            return Error($"export: {N(unweighted.Sum(u => u.Vertices.Count))} vertices have no weight, and a skinned export needs every vertex weighted: "
-                + string.Join("; ", unweighted.Select(u => $"mesh '{u.Mesh}' vertices {string.Join(", ", u.Vertices.Select(N))}"))
-                + ". Weight them with set_weights, or pass allow_unweighted: true to bind them to the first root bone for now. Nothing was written.");
-        }
-
-        var glb = SkinnedExport.Write(model, target.Stem);
-        if (!ToolPaths.Write("export", target, glb.Bytes, out var replaced, out var writeError, overwrite)) return Error(writeError!);
-
-        var skeleton = model.Skeleton!;
-        var all = model.Meshes.SelectMany(m => m.Mesh.LiveVertices.Select(v => m.Mesh.Vertices[v])).ToList();
-        var min = all.Aggregate(Vector3.Min);
-        var max = all.Aggregate(Vector3.Max);
-        static string F(float x) => x.ToString(CultureInfo.InvariantCulture);
-        static string Size(float lo, float hi) => F((float)((double)hi - lo));
-        static string Point(Vector3 v) => $"({F(v.X)}, {F(v.Y)}, {F(v.Z)})";
-
-        var line = $"exported {target.Written(replaced)} {(asPiece ? "as a piece" : "skinned")}: "
-            + $"{N(glb.Pieces.Count)} piece(s) {NameList.Quoted(glb.Pieces)}, {N(glb.Materials.Count)} material(s) {NameList.Quoted(glb.Materials)}, "
-            + $"{N(skeleton.Bones.Count)} bone(s) {NameList.Quoted(skeleton.Names)}, {N(model.Clips.Count)} clip(s)"
-            + (model.Clips.Count > 0 ? " " + NameList.Quoted(model.Clips.Select(c => c.Name)) : "")
-            + $", {N(glb.Triangles)} triangles, size {Size(min.X, max.X)} x {Size(min.Y, max.Y)} x {Size(min.Z, max.Z)} m, bounds {Point(min)} to {Point(max)}";
-        if (glb.BoundToRoot > 0)
-            line += $"; allow_unweighted: {N(glb.BoundToRoot)} vertices with no weight were bound to the first root bone '{skeleton.Bones[0].Name}'";
-
-        line += TargetsPart(model) + source.Describe(written: false);
-        var warnings = source.Limits.Warnings(model, glb.Triangles, glb.Primitives, wholeBody: !asPiece).ToList();
-        warnings.AddRange(GlbExport.UvWarnings(model));
-        warnings.AddRange(GlbExport.MaterialUvWarnings(model));
-        warnings.AddRange(Copy(copies));
-        warnings.AddRange(ClipChecks.Check(model));
-        if (movesWarning is not null) warnings.Add(movesWarning);
-        foreach (var piece in model.Meshes)
-            warnings.AddRange(WarningLines(MeshReport.Create(piece.Mesh).Warnings, level).Select(w => $"mesh '{piece.Name}': " + w.ReplaceLineEndings(" ")));
-        return Line(line + WarningsSuffix(warnings));
-    }
-
-    private static string[] Copy(string? copies) => copies is null ? [] : [copies];
-
-    /// <summary>
-    /// T-164: <see cref="GraphBakes.Resolve"/> gives a mesh-reading graph material one copy per mesh (<c>m@mesh</c>) beside the
-    /// original, which stays in the model with its graph slots and unused. A material that one mesh uses (among the meshes written)
-    /// goes back to its plain name; one that several use keeps its copies, and the warning names them.
-    /// </summary>
-    private static (Model Model, string? Warning) Copies(Model model, IReadOnlyList<(string Copy, string Material, string Mesh)> made)
-    {
-        // A copy is one Resolve made for that mesh, still on its faces; any other `@` name is the user's (RV-82, RV-83).
-        var users = made.Where(c => model.Find(c.Mesh) is { } mesh && Model.MaterialsUsedBy(mesh).Contains(c.Copy))
-            .Select(c => (Base: c.Material, c.Copy, c.Mesh)).ToList();
-        var several = new List<string>();
-        foreach (var g in users.GroupBy(u => u.Base))
-        {
-            if (g.Select(u => u.Mesh).Distinct().Count() > 1)
-            {
-                several.Add($"material '{g.Key}' reads the mesh and is used by several meshes, so it is written once per mesh as {NameList.Quoted(g.Select(u => u.Copy).Distinct())}");
-                continue;
-            }
-            var (plain, copy, name) = g.First();
-            model = model.WithMaterial(model.Materials.First(m => m.Name == copy) with { Name = plain });
-            var mesh = model.Find(name)!;
-            var style = mesh.Style!.WithMaterial(mesh.Style.Materials.Where(p => p.Value == copy).Select(p => p.Key), plain);
-            model = model.With(name, mesh.WithStyle(style));
-        }
-        return (model, several.Count == 0 ? null : string.Join("; ", several));
-    }
-
-    /// <summary>T-107: the morph targets written, by name in glTF target order; empty (nothing added to the result) for a model with none.</summary>
-    private static string TargetsPart(Model model)
-    {
-        var names = model.TargetNames;
-        return names.Count == 0 ? "" : $", {names.Count.ToString(CultureInfo.InvariantCulture)} morph target(s) {NameList.Quoted(names)} in glTF target order";
-    }
-
-    /// <summary>The result line; numbers are culture-invariant.</summary>
-    private static string Materials(string[] names)
-    {
-        return names.Length == 1
-            ? $"1 material '{names[0]}'"
-            : $"{names.Length.ToString(CultureInfo.InvariantCulture)} materials {NameList.Quoted(names)}";
-    }
-
-    private static string Summary(PolygonMesh mesh, string[] materialNames, ToolPath target, bool replaced, int triangles, string limits, IReadOnlyList<string> limitWarnings, IReadOnlyList<string> uvWarnings, Verbosity level)
-    {
-        var report = MeshReport.Create(mesh);
-        var (min, max) = (report.BoundsMin, report.BoundsMax);
-        static string N(float x) => x.ToString(CultureInfo.InvariantCulture);
-        static string Size(float lo, float hi) => N((float)((double)hi - lo));
-        static string Point(Vector3 v) => $"({N(v.X)}, {N(v.Y)}, {N(v.Z)})";
-
-        var line = $"exported {target.Written(replaced)}: "
-            + $"{triangles.ToString(CultureInfo.InvariantCulture)} triangles, {Materials(materialNames)}, "
-            + $"size {Size(min.X, max.X)} x {Size(min.Y, max.Y)} x {Size(min.Z, max.Z)} m, bounds {Point(min)} to {Point(max)}"
-            + limits;
-        var warnings = limitWarnings.Concat(WarningLines(report.Warnings, level)).Select(w => w.ReplaceLineEndings(" ")).Concat(uvWarnings).ToList();
-        return line + WarningsSuffix(warnings);
-    }
 }

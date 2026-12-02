@@ -1,4 +1,6 @@
 .idea/
+carve-test/
+publish/
 
 # cairn: generated listing pages, never committed
 docs/tasks/index.md
